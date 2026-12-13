@@ -7,7 +7,9 @@ Commands:
   serve --technique ID | --random [--difficulty N] [--subcategory S]
   generate [--technique ID] [--difficulty N] [--subcategory S] [--adaptive]
   show / hint / solution / check / record / progress / recommend
-  verify-bank
+  verify-bank / bank-stats
+  quiz-start [--restart] / quiz-next / quiz-answer / quiz-status / quiz-finish / quiz-skip
+  report
 """
 from __future__ import annotations
 
@@ -41,18 +43,6 @@ def progress_path() -> Path:
 def load_bank() -> dict:
     with PROBLEMS_PATH.open(encoding="utf-8") as f:
         return json.load(f)
-
-
-def load_progress() -> dict:
-    path = progress_path()
-    if not path.exists():
-        return {"version": 2, "techniques": {}, "history": [], "generated_ids": []}
-    with path.open(encoding="utf-8") as f:
-        data = json.load(f)
-    data.setdefault("generated_ids", [])
-    data.setdefault("history", [])
-    data.setdefault("techniques", {})
-    return data
 
 
 def save_progress(data: dict) -> None:
@@ -133,8 +123,878 @@ def choose_technique(progress: dict, bank: dict) -> str:
 
 
 def adaptive_difficulty(progress: dict, tech_id: str) -> int:
+    """Prefer live ability recommended difficulty when evidence exists."""
+    ability = ensure_ability(progress)
+    at = ensure_ability_tech(ability, tech_id)
+    total = at["quiz_attempts"] + at["training_attempts"]
+    if total > 0 or ability.get("placement_complete"):
+        return int(at.get("recommended_difficulty", 2))
     st = ensure_tech(progress, tech_id)
     return int(st.get("preferred_difficulty", 2))
+
+
+# --- Placement quiz & live ability report (begin) ---
+
+TECHNIQUE_ORDER = [
+    "basic",
+    "substitution",
+    "integration-by-parts",
+    "trigonometric-integrals",
+    "trigonometric-substitution",
+    "partial-fractions",
+]
+
+QUIZ_MIN_PER_TECH = 2
+QUIZ_TARGET_TOTAL = 12
+QUIZ_MAX_ITEMS = 18
+QUIZ_START_DIFFICULTY = 2
+ABILITY_PRIMARY_WEIGHT = 1.0
+ABILITY_SECONDARY_WEIGHT = 0.55
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def ensure_ability_tech(ability: dict, tech_id: str) -> dict:
+    techs = ability.setdefault("techniques", {})
+    return techs.setdefault(
+        tech_id,
+        {
+            "quiz_attempts": 0,
+            "quiz_correct": 0,
+            "quiz_incorrect": 0,
+            "quiz_unknown": 0,
+            "training_attempts": 0,
+            "training_correct": 0,
+            "training_incorrect": 0,
+            "training_hints": 0,
+            "training_gave_up": 0,
+            "estimated_level": 2.5,
+            "recommended_difficulty": 2,
+            "band": "untested",
+            "confidence": 0.0,
+            "subcategories": {},
+        },
+    )
+
+
+def ensure_ability(progress: dict) -> dict:
+    ability = progress.setdefault(
+        "ability",
+        {
+            "overall_level": 2.5,
+            "techniques": {},
+            "updated_at": None,
+            "placement_complete": False,
+        },
+    )
+    ability.setdefault("techniques", {})
+    ability.setdefault("overall_level", 2.5)
+    ability.setdefault("placement_complete", False)
+    for tid in TECHNIQUE_ORDER:
+        ensure_ability_tech(ability, tid)
+    # Soft-seed from legacy mastery once when ability has no quiz/training evidence yet
+    if not ability.get("_seeded_from_mastery"):
+        for tid in TECHNIQUE_ORDER:
+            at = ensure_ability_tech(ability, tid)
+            if at["quiz_attempts"] + at["training_attempts"] > 0:
+                continue
+            st = progress.get("techniques", {}).get(tid)
+            if not st or int(st.get("attempts", 0)) <= 0:
+                continue
+            at["training_attempts"] = int(st.get("attempts", 0))
+            at["training_correct"] = int(st.get("correct", 0))
+            at["training_incorrect"] = int(st.get("incorrect", 0))
+            at["training_hints"] = int(st.get("solved_with_hints", 0))
+            at["training_gave_up"] = int(st.get("gave_up", 0))
+            pref = int(st.get("preferred_difficulty", 2))
+            mastery = float(st.get("mastery", 0.0) or 0.0)
+            at["estimated_level"] = round(
+                max(1.0, min(5.0, 1.0 + mastery * 3.0 + (pref - 2) * 0.35)), 3
+            )
+        ability["_seeded_from_mastery"] = True
+    return ability
+
+
+def ensure_placement(progress: dict) -> dict:
+    placement = progress.setdefault(
+        "placement",
+        {
+            "status": "not_started",  # not_started | in_progress | completed | skipped
+            "started_at": None,
+            "finished_at": None,
+            "current_problem_id": None,
+            "items": [],
+            "probe_difficulty": {},
+            "stable_techniques": [],
+        },
+    )
+    placement.setdefault("status", "not_started")
+    placement.setdefault("items", [])
+    placement.setdefault("probe_difficulty", {})
+    placement.setdefault("stable_techniques", [])
+    placement.setdefault("current_problem_id", None)
+    for tid in TECHNIQUE_ORDER:
+        placement["probe_difficulty"].setdefault(tid, QUIZ_START_DIFFICULTY)
+    return placement
+
+
+def load_progress() -> dict:
+    path = progress_path()
+    if not path.exists():
+        data = {
+            "version": 2,
+            "techniques": {},
+            "history": [],
+            "generated_ids": [],
+        }
+        ensure_ability(data)
+        ensure_placement(data)
+        return data
+    with path.open(encoding="utf-8") as f:
+        data = json.load(f)
+    data.setdefault("generated_ids", [])
+    data.setdefault("history", [])
+    data.setdefault("techniques", {})
+    ability = ensure_ability(data)
+    ensure_placement(data)
+    # Refresh bands after possible legacy seed
+    if any(
+        ensure_ability_tech(ability, tid)["training_attempts"]
+        + ensure_ability_tech(ability, tid)["quiz_attempts"]
+        > 0
+        for tid in TECHNIQUE_ORDER
+    ):
+        recompute_ability_summary(data)
+    return data
+
+
+def band_for_level(level: float, attempts: int) -> str:
+    if attempts <= 0:
+        return "untested"
+    if level < 2.4:
+        return "weak"
+    if level < 3.5:
+        return "developing"
+    return "strong"
+
+
+def recompute_ability_summary(progress: dict) -> dict:
+    ability = ensure_ability(progress)
+    placement = ensure_placement(progress)
+    levels = []
+    for tid in TECHNIQUE_ORDER:
+        at = ensure_ability_tech(ability, tid)
+        quiz_n = at["quiz_attempts"]
+        train_n = at["training_attempts"]
+        total = quiz_n + train_n
+        at["band"] = band_for_level(at["estimated_level"], total)
+        # confidence grows with evidence, capped
+        at["confidence"] = round(min(1.0, total / 6.0), 3)
+        # recommended difficulty from estimated level
+        rec = int(round(at["estimated_level"]))
+        rec = max(1, min(5, rec))
+        # if weak accuracy on recent training, nudge down
+        if train_n >= 2:
+            train_ok = at["training_correct"]
+            train_bad = at["training_incorrect"] + at["training_gave_up"]
+            if train_bad > train_ok:
+                rec = max(1, rec - 1)
+        at["recommended_difficulty"] = rec
+        # Keep legacy preferred_difficulty in sync when ability has evidence
+        if total > 0:
+            st = ensure_tech(progress, tid)
+            st["preferred_difficulty"] = rec
+        if total > 0:
+            levels.append(at["estimated_level"])
+    ability["overall_level"] = round(sum(levels) / len(levels), 2) if levels else 2.5
+    ability["placement_complete"] = placement.get("status") == "completed"
+    ability["updated_at"] = _now_iso()
+    return ability
+
+
+def apply_ability_outcome(
+    progress: dict,
+    techniques: list[str],
+    primary: str,
+    difficulty: int,
+    result: str,
+    source: str,
+    subcategory: str | None = None,
+) -> None:
+    """Update ability for all techniques on a problem. result: correct|incorrect|unknown|hints|gave_up."""
+    ability = ensure_ability(progress)
+    for i, tid in enumerate(techniques):
+        weight = ABILITY_PRIMARY_WEIGHT if tid == primary or i == 0 else ABILITY_SECONDARY_WEIGHT
+        at = ensure_ability_tech(ability, tid)
+        level = float(at["estimated_level"])
+        d = float(difficulty)
+
+        if source == "quiz":
+            at["quiz_attempts"] += 1
+            if result == "correct":
+                at["quiz_correct"] += 1
+                # Pull level toward difficulty + 0.7
+                target = d + 0.7
+                level = level + weight * 0.45 * (target - level)
+            elif result == "incorrect":
+                at["quiz_incorrect"] += 1
+                target = max(1.0, d - 1.0)
+                level = level + weight * 0.55 * (target - level)
+            else:  # unknown / don't-know
+                at["quiz_unknown"] += 1
+                target = max(1.0, d - 1.2)
+                level = level + weight * 0.6 * (target - level)
+        else:
+            at["training_attempts"] += 1
+            if result == "correct":
+                at["training_correct"] += 1
+                target = d + 0.8
+                level = level + weight * 0.35 * (target - level)
+            elif result == "hints":
+                at["training_hints"] += 1
+                target = d - 0.3
+                level = level + weight * 0.25 * (target - level)
+            elif result == "incorrect":
+                at["training_incorrect"] += 1
+                target = max(1.0, d - 1.0)
+                level = level + weight * 0.4 * (target - level)
+            elif result == "gave_up":
+                at["training_gave_up"] += 1
+                target = max(1.0, d - 1.2)
+                level = level + weight * 0.45 * (target - level)
+
+        at["estimated_level"] = round(max(1.0, min(5.0, level)), 3)
+
+        if subcategory and tid == primary:
+            sc = at.setdefault("subcategories", {}).setdefault(
+                subcategory,
+                {"attempts": 0, "correct": 0, "incorrect": 0, "unknown": 0, "hints": 0, "gave_up": 0},
+            )
+            sc["attempts"] += 1
+            key = {
+                "correct": "correct",
+                "incorrect": "incorrect",
+                "unknown": "unknown",
+                "hints": "hints",
+                "gave_up": "gave_up",
+            }.get(result, "incorrect")
+            sc[key] = sc.get(key, 0) + 1
+
+    recompute_ability_summary(progress)
+
+
+def quiz_evidence(placement: dict, tech_id: str) -> int:
+    n = 0
+    for item in placement.get("items", []):
+        if item.get("result") is None:
+            continue
+        techs = item.get("techniques") or [item.get("technique")]
+        if tech_id in techs:
+            n += 1
+    return n
+
+
+def quiz_technique_results(placement: dict, tech_id: str) -> list[str]:
+    out = []
+    for item in placement.get("items", []):
+        if item.get("result") is None:
+            continue
+        techs = item.get("techniques") or [item.get("technique")]
+        if tech_id in techs:
+            out.append(item["result"])
+    return out
+
+
+def update_probe_difficulty(placement: dict, tech_id: str, difficulty: int, result: str) -> int:
+    probes = placement.setdefault("probe_difficulty", {})
+    cur = int(probes.get(tech_id, QUIZ_START_DIFFICULTY))
+    old = cur
+    if result == "correct":
+        # Move up toward / past the problem difficulty
+        cur = max(cur, min(5, difficulty + 1))
+        if difficulty >= cur:
+            cur = min(5, difficulty + 1)
+    else:
+        # incorrect / unknown — step down
+        cur = min(cur, max(1, difficulty - 1))
+        if result == "unknown":
+            cur = max(1, cur - (1 if difficulty <= cur else 0))
+    # Also nudge relative to old probe
+    if result == "correct" and difficulty >= old:
+        cur = min(5, max(cur, old + 1))
+    elif result != "correct":
+        cur = max(1, min(cur, old - 1))
+    probes[tech_id] = cur
+    return cur
+
+
+def mark_stable_if_ready(placement: dict, tech_id: str, old_probe: int, new_probe: int) -> None:
+    stable = placement.setdefault("stable_techniques", [])
+    results = quiz_technique_results(placement, tech_id)
+    if len(results) >= QUIZ_MIN_PER_TECH and old_probe == new_probe:
+        if tech_id not in stable:
+            stable.append(tech_id)
+    # Also stabilize after 3+ evidence items
+    if len(results) >= 3 and tech_id not in stable:
+        stable.append(tech_id)
+
+
+def technique_still_climbing(placement: dict, tech_id: str) -> bool:
+    """True when the last scored quiz item for this technique was correct and the next probe is harder."""
+    last = None
+    for item in placement.get("items", []):
+        if item.get("result") is None:
+            continue
+        techs = item.get("techniques") or [item.get("technique")]
+        target = item.get("target_technique") or item.get("technique")
+        if tech_id in techs or target == tech_id:
+            last = item
+    if last is None or last.get("result") != "correct":
+        return False
+    probe = int(placement.get("probe_difficulty", {}).get(tech_id, QUIZ_START_DIFFICULTY))
+    return probe > int(last.get("difficulty", QUIZ_START_DIFFICULTY))
+
+
+def placement_ready_to_finish(placement: dict) -> bool:
+    if placement.get("status") == "completed":
+        return True
+    items = [i for i in placement.get("items", []) if i.get("result") is not None]
+    if len(items) >= QUIZ_MAX_ITEMS:
+        return True
+    all_min = all(quiz_evidence(placement, tid) >= QUIZ_MIN_PER_TECH for tid in TECHNIQUE_ORDER)
+    if not all_min:
+        return False
+    # Keep going while a technique is still succeeding and the next probe is harder,
+    # so a strong student can be measured above difficulty 3. Cap remains QUIZ_MAX_ITEMS.
+    if any(technique_still_climbing(placement, tid) for tid in TECHNIQUE_ORDER):
+        return False
+    stable = set(placement.get("stable_techniques", []))
+    if len(items) >= QUIZ_TARGET_TOTAL and all(tid in stable or quiz_evidence(placement, tid) >= 3 for tid in TECHNIQUE_ORDER):
+        return True
+    if all(tid in stable for tid in TECHNIQUE_ORDER):
+        return True
+    # Finish once every tech has min evidence and we hit target total, unless still climbing.
+    if all_min and len(items) >= QUIZ_TARGET_TOTAL:
+        return True
+    return False
+
+
+def choose_quiz_target(placement: dict) -> tuple[str, int]:
+    """Pick next technique and difficulty for placement."""
+    evidence = {tid: quiz_evidence(placement, tid) for tid in TECHNIQUE_ORDER}
+    stable = set(placement.get("stable_techniques", []))
+    probes = placement.get("probe_difficulty", {})
+
+    # Priority 1: techniques below minimum evidence
+    needy = [tid for tid in TECHNIQUE_ORDER if evidence[tid] < QUIZ_MIN_PER_TECH]
+    if needy:
+        # Prefer never-tested, then lowest evidence
+        needy.sort(key=lambda t: (evidence[t], TECHNIQUE_ORDER.index(t)))
+        tid = needy[0]
+        return tid, int(probes.get(tid, QUIZ_START_DIFFICULTY))
+
+    # Priority 2: unstable techniques with least evidence
+    unstable = [tid for tid in TECHNIQUE_ORDER if tid not in stable]
+    if unstable:
+        unstable.sort(key=lambda t: (evidence[t], TECHNIQUE_ORDER.index(t)))
+        tid = unstable[0]
+        return tid, int(probes.get(tid, QUIZ_START_DIFFICULTY))
+
+    # Priority 3: weakest probe / lowest estimated — but finish should catch this
+    tid = min(TECHNIQUE_ORDER, key=lambda t: (probes.get(t, 2), evidence[t]))
+    return tid, int(probes.get(tid, QUIZ_START_DIFFICULTY))
+
+
+def pick_quiz_problem(bank: dict, placement: dict, tech_id: str, difficulty: int) -> dict | None:
+    used = {item["problem_id"] for item in placement.get("items", [])}
+    # Prefer pure (single-technique) for cleaner diagnostic signal on early evidence
+    evidence = quiz_evidence(placement, tech_id)
+
+    def pool_for(diff: int, pure_only: bool) -> list[dict]:
+        out = []
+        for p in bank["problems"]:
+            if p["id"] in used:
+                continue
+            if not matches_technique(p, tech_id):
+                continue
+            if p["difficulty"] != diff:
+                continue
+            techs = problem_techniques(p)
+            is_mixed = bool(p.get("is_mixed") or len(techs) > 1)
+            if pure_only and is_mixed:
+                continue
+            # Prefer primary match
+            out.append(p)
+        # Sort: primary technique first
+        out.sort(key=lambda p: (0 if p["technique"] == tech_id else 1, p["id"]))
+        return out
+
+    pure_first = evidence < QUIZ_MIN_PER_TECH
+    for delta in (0, 1, -1, 2, -2):
+        d = difficulty + delta
+        if d < 1 or d > 5:
+            continue
+        pool = pool_for(d, pure_only=pure_first)
+        if not pool and pure_first:
+            pool = pool_for(d, pure_only=False)
+        if pool:
+            return pool[0]
+    # Last resort: any unused matching technique
+    pool = [p for p in bank["problems"] if p["id"] not in used and matches_technique(p, tech_id)]
+    pool.sort(key=lambda p: (abs(p["difficulty"] - difficulty), 0 if p["technique"] == tech_id else 1, p["id"]))
+    return pool[0] if pool else None
+
+
+def format_quiz_problem(p: dict) -> str:
+    lines = [
+        "MODE: placement-quiz",
+        f"DIFFICULTY: {p['difficulty']} (1=easiest, 5=hardest)",
+        "SOURCE: bank",
+        "TECHNIQUE: (hidden during placement)",
+        f"PROMPT: {p['prompt']}",
+        "INSTRUCTIONS_FOR_TUTOR: Placement is diagnostic, not teaching. "
+        "Present only the prompt. Do not show hints, solution, technique name, "
+        "or subcategory unless the student explicitly asks to stop the quiz. "
+        "After they answer or say they do not know, call quiz-answer without needing a problem id. "
+        "Do not show internal problem ids; their prefixes name the technique.",
+    ]
+    return "\n".join(lines)
+
+
+def format_ability_report(progress: dict, bank: dict) -> str:
+    ability = recompute_ability_summary(progress)
+    placement = ensure_placement(progress)
+    tech_names = {t["id"]: t["name"] for t in bank["techniques"]}
+    lines: list[str] = []
+    lines.append("ABILITY_REPORT")
+    lines.append(f"OVERALL_LEVEL: {ability['overall_level']} (1=beginner … 5=advanced)")
+    status = placement.get("status", "not_started")
+    lines.append(f"PLACEMENT_STATUS: {status}")
+    if status == "completed":
+        lines.append(f"PLACEMENT_FINISHED_AT: {placement.get('finished_at')}")
+    elif status == "in_progress":
+        scored = sum(1 for i in placement.get("items", []) if i.get("result") is not None)
+        lines.append(f"PLACEMENT_PROGRESS: {scored} scored item(s); finish with quiz-finish when ready")
+    elif status == "skipped":
+        lines.append("NOTE: Placement was skipped; estimates come from training only until you run quiz-start.")
+    else:
+        lines.append("NOTE: Placement not started. Offer quiz-start on first use, or skip and practice.")
+    lines.append("")
+    lines.append("PER_TECHNIQUE:")
+    hdr = (
+        f"{'technique':28s} {'band':11s} {'level':>5} {'rec':>3} "
+        f"{'q_ok':>4} {'q_bad':>5} {'t_ok':>4} {'t_n':>4} {'conf':>5}"
+    )
+    lines.append(hdr)
+    weak = []
+    developing = []
+    strong = []
+    for tid in TECHNIQUE_ORDER:
+        at = ensure_ability_tech(ability, tid)
+        q_bad = at["quiz_incorrect"] + at["quiz_unknown"]
+        t_n = at["training_attempts"]
+        line = (
+            f"{tid:28s} {at['band']:11s} {at['estimated_level']:5.2f} {at['recommended_difficulty']:3d} "
+            f"{at['quiz_correct']:4d} {q_bad:5d} {at['training_correct']:4d} {t_n:4d} {at['confidence']:5.2f}"
+        )
+        lines.append(line)
+        name = tech_names.get(tid, tid)
+        if at["band"] == "weak":
+            weak.append((tid, name, at))
+        elif at["band"] == "developing":
+            developing.append((tid, name, at))
+        elif at["band"] == "strong":
+            strong.append((tid, name, at))
+
+    # Weak subcategories
+    weak_subs: list[str] = []
+    for tid in TECHNIQUE_ORDER:
+        at = ensure_ability_tech(ability, tid)
+        for sub, sc in sorted(at.get("subcategories", {}).items()):
+            att = sc.get("attempts", 0)
+            if att < 2:
+                continue
+            ok = sc.get("correct", 0)
+            if ok / att < 0.45:
+                weak_subs.append(f"{tid}/{sub} ({ok}/{att})")
+    if weak_subs:
+        lines.append("")
+        lines.append("WEAK_SUBCATEGORIES:")
+        for s in weak_subs[:12]:
+            lines.append(f"  - {s}")
+
+    lines.append("")
+    lines.append("RECOMMENDED_TRAINING_PLAN:")
+    plan_items = []
+    for tid, name, at in weak + developing:
+        plan_items.append(
+            f"  - Start with {tid} ({name}) at difficulty {at['recommended_difficulty']} "
+            f"[{at['band']}, level {at['estimated_level']:.2f}]"
+        )
+    for tid, name, at in strong:
+        plan_items.append(
+            f"  - Light review: {tid} ({name}) at difficulty {at['recommended_difficulty']} "
+            f"[strong, level {at['estimated_level']:.2f}]"
+        )
+    if not plan_items:
+        lines.append("  - Take the placement quiz (quiz-start) or begin practice; no ability data yet.")
+    else:
+        lines.extend(plan_items[:8])
+
+    lines.append("")
+    lines.append(
+        "NOTE: Training outcomes update this report in real time via record. "
+        "Call report anytime; serve/generate --adaptive use recommended difficulty per technique."
+    )
+    if ability.get("updated_at"):
+        lines.append(f"UPDATED_AT: {ability['updated_at']}")
+    return "\n".join(lines)
+
+
+def cmd_quiz_start(args: argparse.Namespace) -> int:
+    bank = load_bank()
+    progress = load_progress()
+    placement = ensure_placement(progress)
+    restart = bool(getattr(args, "restart", False))
+
+    if placement["status"] == "in_progress" and not restart:
+        scored = sum(1 for i in placement["items"] if i.get("result") is not None)
+        print("QUIZ_STATUS: in_progress (resumed; use --restart to wipe and start over)")
+        print(f"SCORED_ITEMS: {scored}")
+        print("CURRENT_PROBLEM: pending" if placement.get("current_problem_id") else "CURRENT_PROBLEM: none")
+        print("NEXT: Run quiz-next to serve the current or next placement problem.")
+        save_progress(progress)
+        return 0
+
+    if placement["status"] == "completed" and not restart:
+        print("QUIZ_STATUS: completed")
+        print("NOTE: Placement already finished. Use quiz-start --restart to retake, or report to view the ability report.")
+        print(format_ability_report(progress, bank))
+        return 0
+
+    # Fresh start / restart
+    placement["status"] = "in_progress"
+    placement["started_at"] = _now_iso()
+    placement["finished_at"] = None
+    placement["current_problem_id"] = None
+    placement["items"] = []
+    placement["probe_difficulty"] = {tid: QUIZ_START_DIFFICULTY for tid in TECHNIQUE_ORDER}
+    placement["stable_techniques"] = []
+    # Reset quiz counters in ability but preserve training evidence
+    ability = ensure_ability(progress)
+    for tid in TECHNIQUE_ORDER:
+        at = ensure_ability_tech(ability, tid)
+        at["quiz_attempts"] = 0
+        at["quiz_correct"] = 0
+        at["quiz_incorrect"] = 0
+        at["quiz_unknown"] = 0
+        # Re-seed estimated level from training if any, else neutral
+        if at["training_attempts"] > 0:
+            # leave estimated_level as-is from training
+            pass
+        else:
+            at["estimated_level"] = 2.5
+            at["band"] = "untested"
+            at["recommended_difficulty"] = 2
+            at["confidence"] = 0.0
+    ability["placement_complete"] = False
+    recompute_ability_summary(progress)
+    save_progress(progress)
+    print("QUIZ_STATUS: started")
+    print(f"PLACEMENT_GOAL: Cover all {len(TECHNIQUE_ORDER)} techniques; about {QUIZ_TARGET_TOTAL}–{QUIZ_MAX_ITEMS} questions.")
+    print("RULES: Diagnostic only — no hints or solutions during the quiz unless the student stops.")
+    print("NEXT: Run quiz-next for the first problem.")
+    return 0
+
+
+def cmd_quiz_next(_: argparse.Namespace) -> int:
+    bank = load_bank()
+    progress = load_progress()
+    placement = ensure_placement(progress)
+
+    if placement["status"] in ("not_started", "skipped"):
+        print("No placement quiz in progress. Run quiz-start first.", file=sys.stderr)
+        return 2
+    if placement["status"] == "completed":
+        print("Placement already completed. Use report, or quiz-start --restart to retake.", file=sys.stderr)
+        return 2
+
+    # If a current problem is waiting for an answer, re-serve it
+    cur = placement.get("current_problem_id")
+    if cur:
+        # Check if already answered
+        open_item = None
+        for item in reversed(placement["items"]):
+            if item["problem_id"] == cur:
+                open_item = item
+                break
+        if open_item and open_item.get("result") is None:
+            p = get_problem(bank, cur, progress)
+            print(format_quiz_problem(p))
+            print("NOTE: Waiting for quiz-answer on this problem.")
+            return 0
+
+    if placement_ready_to_finish(placement):
+        print("QUIZ_READY_TO_FINISH: true")
+        print("Enough evidence gathered. Run quiz-finish to generate the ability report.")
+        return 0
+
+    tech_id, diff = choose_quiz_target(placement)
+    p = pick_quiz_problem(bank, placement, tech_id, diff)
+    if p is None:
+        print(f"No unused bank problem for {tech_id} near difficulty {diff}. Try quiz-finish.", file=sys.stderr)
+        return 1
+
+    placement["current_problem_id"] = p["id"]
+    placement["items"].append(
+        {
+            "problem_id": p["id"],
+            "technique": p["technique"],
+            "techniques": problem_techniques(p),
+            "difficulty": p["difficulty"],
+            "target_technique": tech_id,
+            "probe_difficulty": diff,
+            "result": None,
+            "at": None,
+        }
+    )
+    save_progress(progress)
+    print(format_quiz_problem(p))
+    scored = sum(1 for i in placement["items"] if i.get("result") is not None)
+    print(f"QUIZ_ITEM: {scored + 1} (max {QUIZ_MAX_ITEMS})")
+    return 0
+
+
+def cmd_quiz_answer(args: argparse.Namespace) -> int:
+    bank = load_bank()
+    progress = load_progress()
+    placement = ensure_placement(progress)
+
+    if placement["status"] != "in_progress":
+        print("No placement quiz in progress.", file=sys.stderr)
+        return 2
+
+    pid = args.id or placement.get("current_problem_id")
+    if not pid:
+        print("No current quiz problem. Run quiz-next first.", file=sys.stderr)
+        return 2
+    # Find open item
+    item = None
+    for it in reversed(placement["items"]):
+        if it["problem_id"] == pid and it.get("result") is None:
+            item = it
+            break
+    if item is None:
+        # Allow answering current even if already recorded? No — reject
+        for it in reversed(placement["items"]):
+            if it["problem_id"] == pid:
+                print(f"Problem {pid} already scored as {it.get('result')}.", file=sys.stderr)
+                return 2
+        print(f"Problem {pid} is not the current quiz item. Run quiz-next first.", file=sys.stderr)
+        return 2
+
+    result = getattr(args, "result", None)
+    answer = getattr(args, "answer", None)
+    if result and answer:
+        print("Provide either --result or --answer, not both.", file=sys.stderr)
+        return 2
+    if not result and not answer:
+        print("Provide --result correct|incorrect|unknown or --answer EXPR.", file=sys.stderr)
+        return 2
+
+    if answer is not None:
+        p = get_problem(bank, pid, progress)
+        if not HAS_SYMPY:
+            print("sympy required to check --answer; use --result instead.", file=sys.stderr)
+            return 2
+        status, msg = try_sympy_check(p["integrand"], p["answer_expr"], answer)
+        print(f"CHECK_STATUS: {status}")
+        print(f"MESSAGE: {msg}")
+        result = "correct" if status == "ok" else "incorrect"
+    else:
+        if result not in ("correct", "incorrect", "unknown"):
+            print("result must be correct|incorrect|unknown", file=sys.stderr)
+            return 2
+
+    p = get_problem(bank, pid, progress)
+    techs = problem_techniques(p)
+    primary = p["technique"]
+    difficulty = int(p["difficulty"])
+    item["result"] = result
+    item["at"] = _now_iso()
+    item["techniques"] = techs
+
+    # Update probe for target technique (and primary)
+    targets = []
+    tt = item.get("target_technique") or primary
+    targets.append(tt)
+    if primary not in targets:
+        targets.append(primary)
+
+    for tid in targets:
+        old_probe = int(placement["probe_difficulty"].get(tid, QUIZ_START_DIFFICULTY))
+        new_probe = update_probe_difficulty(placement, tid, difficulty, result)
+        mark_stable_if_ready(placement, tid, old_probe, new_probe)
+        # Do not print the technique name while placement is in progress.
+
+    apply_ability_outcome(
+        progress,
+        techs,
+        primary,
+        difficulty,
+        result,
+        source="quiz",
+        subcategory=p.get("subcategory"),
+    )
+
+    # Also lightly update legacy mastery so progress stays coherent (quiz counts as attempt)
+    for i, tid in enumerate(techs):
+        st = ensure_tech(progress, tid)
+        # Weight: full credit only for primary on mastery counters
+        if tid != primary and i != 0:
+            # half-weight: only bump attempts lightly via fractional? Keep integer — count full but mastery already soft
+            pass
+        st["attempts"] += 1
+        if result == "correct":
+            st["correct"] += 1
+        elif result == "incorrect":
+            st["incorrect"] += 1
+        else:
+            st["gave_up"] += 1  # unknown ~ gave up diagnostically
+        st["last_practiced"] = item["at"]
+        mastery_update(st)
+        # Sync preferred from ability
+        at = ensure_ability_tech(ensure_ability(progress), tid)
+        st["preferred_difficulty"] = at["recommended_difficulty"]
+
+    progress["history"].append(
+        {
+            "problem_id": pid,
+            "technique": primary,
+            "techniques": techs,
+            "subcategory": p.get("subcategory"),
+            "result": "correct" if result == "correct" else ("gave_up" if result == "unknown" else "incorrect"),
+            "hints_used": 0,
+            "difficulty": difficulty,
+            "source": "placement-quiz",
+            "at": item["at"],
+        }
+    )
+    if len(progress["history"]) > 500:
+        progress["history"] = progress["history"][-500:]
+
+    if placement.get("current_problem_id") == pid:
+        placement["current_problem_id"] = None
+
+    save_progress(progress)
+
+    print(f"QUIZ_RECORDED: result={result}")
+    scored = sum(1 for i in placement["items"] if i.get("result") is not None)
+    print(f"SCORED_ITEMS: {scored}/{QUIZ_MAX_ITEMS}")
+
+    if placement_ready_to_finish(placement):
+        print("QUIZ_READY_TO_FINISH: true")
+        print("Run quiz-finish to see the ability report (or quiz-next will remind you).")
+    else:
+        print("NEXT: quiz-next")
+    return 0
+
+
+def cmd_quiz_status(_: argparse.Namespace) -> int:
+    progress = load_progress()
+    placement = ensure_placement(progress)
+    ability = ensure_ability(progress)
+    print(f"QUIZ_STATUS: {placement.get('status')}")
+    print(f"STARTED_AT: {placement.get('started_at')}")
+    print(f"FINISHED_AT: {placement.get('finished_at')}")
+    print("CURRENT_PROBLEM: pending" if placement.get("current_problem_id") else "CURRENT_PROBLEM: none")
+    scored = [i for i in placement.get("items", []) if i.get("result") is not None]
+    pending = [i for i in placement.get("items", []) if i.get("result") is None]
+    print(f"SCORED_ITEMS: {len(scored)}")
+    print(f"PENDING_ITEMS: {len(pending)}")
+    print("EVIDENCE_BY_TECHNIQUE:")
+    for tid in TECHNIQUE_ORDER:
+        n = quiz_evidence(placement, tid)
+        probe = placement.get("probe_difficulty", {}).get(tid, QUIZ_START_DIFFICULTY)
+        stable = tid in placement.get("stable_techniques", [])
+        at = ensure_ability_tech(ability, tid)
+        print(
+            f"  {tid}: evidence={n} probe_diff={probe} stable={stable} "
+            f"level={at['estimated_level']:.2f} band={at['band']}"
+        )
+    print(f"READY_TO_FINISH: {placement_ready_to_finish(placement)}")
+    # Do not reveal answers or problem solutions
+    if scored:
+        print("RECENT_RESULTS (no answers shown):")
+        for n, item in enumerate(scored[-8:], start=max(1, len(scored) - 7)):
+            print(f"  item {n}: {item['result']} (d{item['difficulty']})")
+    return 0
+
+
+def cmd_quiz_finish(_: argparse.Namespace) -> int:
+    bank = load_bank()
+    progress = load_progress()
+    placement = ensure_placement(progress)
+
+    if placement["status"] == "not_started":
+        print("No placement quiz to finish. Run quiz-start first.", file=sys.stderr)
+        return 2
+    if placement["status"] == "skipped":
+        print("Placement was skipped. Use quiz-start to begin, or report for training-based estimates.")
+        print(format_ability_report(progress, bank))
+        return 0
+
+    scored = [i for i in placement.get("items", []) if i.get("result") is not None]
+    if placement["status"] == "in_progress" and not scored:
+        print("No scored quiz items yet. Answer at least one question, or quiz-start --restart.", file=sys.stderr)
+        return 2
+
+    # Drop unanswered dangling current item
+    placement["items"] = [i for i in placement["items"] if i.get("result") is not None]
+    placement["current_problem_id"] = None
+    placement["status"] = "completed"
+    placement["finished_at"] = _now_iso()
+    ability = ensure_ability(progress)
+    ability["placement_complete"] = True
+    recompute_ability_summary(progress)
+    save_progress(progress)
+
+    print("QUIZ_STATUS: completed")
+    print(f"SCORED_ITEMS: {len(scored)}")
+    print("")
+    print(format_ability_report(progress, bank))
+    return 0
+
+
+def cmd_quiz_skip(_: argparse.Namespace) -> int:
+    """Allow skipping placement without breaking ordinary practice."""
+    progress = load_progress()
+    placement = ensure_placement(progress)
+    if placement["status"] == "completed":
+        print("Placement already completed; nothing to skip.")
+        return 0
+    placement["status"] = "skipped"
+    placement["finished_at"] = _now_iso()
+    placement["current_problem_id"] = None
+    # Keep any partial items but mark skipped
+    ensure_ability(progress)["placement_complete"] = False
+    save_progress(progress)
+    print("QUIZ_STATUS: skipped")
+    print("NOTE: Ordinary practice works as usual. You can run quiz-start later.")
+    return 0
+
+
+def cmd_report(_: argparse.Namespace) -> int:
+    bank = load_bank()
+    progress = load_progress()
+    print(format_ability_report(progress, bank))
+    print(f"PROGRESS_FILE: {progress_path()}")
+    return 0
+
+
+# --- Placement quiz & live ability report (end) ---
 
 
 def format_problem(p: dict, reveal_technique: bool) -> str:
@@ -2950,10 +3810,49 @@ def cmd_record(args: argparse.Namespace) -> int:
             sc["gave_up"] += 1
     mastery_update(tech)
     new_diff = tune_difficulty(tech, result, hints_used)
+
+    # Update all techniques on mixed problems (primary weighted more inside apply_ability_outcome)
+    techs = problem_techniques(p)
+    ability_result = result
+    apply_ability_outcome(
+        progress,
+        techs,
+        p["technique"],
+        int(p.get("difficulty") or new_diff),
+        ability_result,
+        source="training",
+        subcategory=sub,
+    )
+    # Secondary techniques: also bump legacy counters lightly for mixed
+    for tid in techs:
+        if tid == p["technique"]:
+            continue
+        st2 = ensure_tech(progress, tid)
+        st2["attempts"] += 1
+        if result == "correct":
+            st2["correct"] += 1
+        elif result == "incorrect":
+            st2["incorrect"] += 1
+        elif result == "hints":
+            st2["solved_with_hints"] += 1
+        elif result == "gave_up":
+            st2["gave_up"] += 1
+        st2["hints_used_total"] += max(0, hints_used)
+        st2["last_practiced"] = tech["last_practiced"]
+        mastery_update(st2)
+        at2 = ensure_ability_tech(ensure_ability(progress), tid)
+        st2["preferred_difficulty"] = at2["recommended_difficulty"]
+
+    # Sync primary preferred_difficulty with ability recommendation
+    at_primary = ensure_ability_tech(ensure_ability(progress), p["technique"])
+    new_diff = int(at_primary["recommended_difficulty"])
+    tech["preferred_difficulty"] = new_diff
+
     progress["history"].append(
         {
             "problem_id": p["id"],
             "technique": p["technique"],
+            "techniques": techs,
             "subcategory": sub,
             "result": result,
             "hints_used": hints_used,
@@ -2967,12 +3866,18 @@ def cmd_record(args: argparse.Namespace) -> int:
     save_progress(progress)
     print(f"RECORDED: {p['id']} result={result} hints_used={hints_used}")
     print(f"TECHNIQUE: {p['technique']}")
+    if len(techs) > 1:
+        print(f"TECHNIQUES_UPDATED: {', '.join(techs)}")
     if sub:
         print(f"SUBCATEGORY: {sub}")
     print(f"ATTEMPTS: {tech['attempts']}")
     print(f"ACCURACY: {accuracy(tech):.1%}")
     print(f"MASTERY: {tech['mastery']:.3f}")
     print(f"PREFERRED_DIFFICULTY: {new_diff}")
+    print(
+        f"ABILITY_UPDATE: {p['technique']} level={at_primary['estimated_level']:.2f} "
+        f"band={at_primary['band']} recommended_difficulty={new_diff}"
+    )
     print(f"PROGRESS_FILE: {progress_path()}")
     return 0
 
@@ -3005,31 +3910,53 @@ def cmd_progress(_: argparse.Namespace) -> int:
 def cmd_recommend(_: argparse.Namespace) -> int:
     bank = load_bank()
     progress = load_progress()
+    ability = recompute_ability_summary(progress)
+    placement = ensure_placement(progress)
+    if placement.get("status") in ("not_started",) and all(
+        ensure_ability_tech(ability, t["id"])["quiz_attempts"]
+        + ensure_ability_tech(ability, t["id"])["training_attempts"]
+        == 0
+        for t in bank["techniques"]
+    ):
+        print("PLACEMENT_OFFER: No ability data yet. Offer quiz-start (or quiz-skip to practice immediately).")
     ranked = []
+    band_priority = {"weak": 0, "untested": 1, "developing": 2, "strong": 3}
     for t in bank["techniques"]:
         st = ensure_tech(progress, t["id"])
         mastery_update(st)
-        priority = (1.0 - st["mastery"]) * 2.0 + (1.0 / (1 + st["attempts"]))
-        ranked.append((priority, t, st))
+        at = ensure_ability_tech(ability, t["id"])
+        priority = (
+            (3 - band_priority.get(at["band"], 1)) * 2.0
+            + (1.0 - st["mastery"]) * 2.0
+            + (1.0 / (1 + st["attempts"]))
+            + (5 - at["estimated_level"]) * 0.15
+        )
+        ranked.append((priority, t, st, at))
     ranked.sort(key=lambda x: -x[0])
     print("RECOMMENDATIONS (highest priority first):")
-    for i, (pri, t, st) in enumerate(ranked, 1):
+    for i, (pri, t, st, at) in enumerate(ranked, 1):
         reason = []
-        if st["attempts"] == 0:
+        if at["band"] == "untested" and st["attempts"] == 0:
             reason.append("not practiced yet")
-        if st["mastery"] < 0.4:
+        reason.append(f"ability {at['band']} (level {at['estimated_level']:.2f})")
+        if st["mastery"] < 0.4 and st["attempts"]:
             reason.append("low mastery")
-        elif st["mastery"] < 0.7:
+        elif st["mastery"] < 0.7 and st["attempts"]:
             reason.append("needs consolidation")
-        else:
-            reason.append("strong — light review")
-        reason.append(f"preferred difficulty {st.get('preferred_difficulty', 2)}")
+        elif st["attempts"]:
+            reason.append("mastery ok")
+        reason.append(f"recommended difficulty {at['recommended_difficulty']}")
         print(
             f"  {i}. {t['id']} ({t['name']}) mastery={st['mastery']:.2f} "
             f"attempts={st['attempts']} — {', '.join(reason)}"
         )
     best = ranked[0][1]
-    print(f"NEXT_SUGGESTION: Practice technique '{best['id']}' next (or generate --adaptive).")
+    best_at = ranked[0][3]
+    print(
+        f"NEXT_SUGGESTION: Practice technique '{best['id']}' at difficulty "
+        f"{best_at['recommended_difficulty']} (or generate --adaptive)."
+    )
+    print("TIP: Run report for the full ability report and training plan.")
     return 0
 
 
@@ -3141,6 +4068,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("recommend")
     sub.add_parser("verify-bank")
     sub.add_parser("bank-stats")
+    # Placement quiz & ability report
+    s = sub.add_parser("quiz-start", help="Begin or resume placement quiz")
+    s.add_argument("--restart", action="store_true", help="Wipe in-progress/completed quiz and start over")
+    sub.add_parser("quiz-next", help="Serve the next placement problem")
+    s = sub.add_parser("quiz-answer", help="Score a placement answer")
+    s.add_argument("--id", required=False, help="Optional. Defaults to the current placement problem.")
+    s.add_argument("--answer", help="Student answer expression (checked with SymPy)")
+    s.add_argument("--result", choices=["correct", "incorrect", "unknown"])
+    sub.add_parser("quiz-status", help="Placement progress without revealing answers")
+    sub.add_parser("quiz-finish", help="End placement and print ability report")
+    sub.add_parser("quiz-skip", help="Skip placement and practice normally")
+    sub.add_parser("report", help="Print the current integration ability report")
     return p
 
 
@@ -3160,6 +4099,13 @@ def main(argv: list[str] | None = None) -> int:
         "recommend": cmd_recommend,
         "verify-bank": cmd_verify_bank,
         "bank-stats": cmd_bank_stats,
+        "quiz-start": cmd_quiz_start,
+        "quiz-next": cmd_quiz_next,
+        "quiz-answer": cmd_quiz_answer,
+        "quiz-status": cmd_quiz_status,
+        "quiz-finish": cmd_quiz_finish,
+        "quiz-skip": cmd_quiz_skip,
+        "report": cmd_report,
     }[args.cmd](args)
 
 
