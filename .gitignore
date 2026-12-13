@@ -1,0 +1,16 @@
+# Local practice progress (never commit student stats)
+progress.json
+**/progress.json
+.integration-practice/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
